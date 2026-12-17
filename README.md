@@ -28,14 +28,19 @@ credentials and pairings (see `docs/decisions/0002-companion-secret-envelope.md`
 The `bot-discord` adapter owns Poise/Serenity and exposes only validated
 configuration, readiness, and an owned lifecycle future to `apps/bot`.
 Startup initializes PostgreSQL before registering the Discord component.
-The public command surface is deliberately limited to the harmless slash-only
-`/ping`, which replies with `pong`; no authorization policy is required for
-that command by design.
+The public command surface is the harmless slash-only `/ping`, which replies
+with `pong` and needs no authorization by design. When `/login` is enabled
+(Rust+ group A plus `LOGIN_PUBLIC_HOST`), the owner-only `/login start` and
+`/login cancel` are added (ADR 0003). The owner is the application owner, or
+the team owner for a team app, looked up once at startup; if that lookup fails,
+`/login` refuses everyone. Startup reconciles the global command set by name
+and shape and rewrites it only when it differs.
 
 Live Discord startup requires a real `DISCORD_TOKEN` and network access.
 Credentials are never logged or used in tests. Deterministic adapter tests
 cover command metadata, token redaction, setup/startup failure propagation,
-terminal readiness, and bounded cancellation; invoking `/ping` against Discord
+terminal readiness, bounded cancellation, owner resolution, command
+reconciliation and `/login` button authorization; invoking `/ping` against Discord
 remains a token-gated manual smoke check.
 
 Install the developer tools used by CI as needed: `cargo-nextest`, `cargo-deny`, `cargo-shear`, `cargo-llvm-cov`, and Lefthook.

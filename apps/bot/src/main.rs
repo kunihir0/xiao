@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use bot::{BoxError, Composition, CtrlCSignal};
 use bot_application::{
-    BoxFuture, CompanionSupervisor, LegacyAccount, PairingRuntime, PairingService, PushCredential,
-    RuntimeError, ServiceError, SessionConfig, SupervisorPorts,
+    AccountSwitch, BoxFuture, CompanionLoginService, CompanionRegistrar, CompanionSupervisor,
+    CoordinatorPorts, CoordinatorTimings, LegacyAccount, LoginCoordinator, LoginLinkBase,
+    PairingRuntime, PairingService, PushCredential, PushCredentialStore, RuntimeError,
+    ServiceError, SessionConfig, SupervisorPorts,
 };
 use bot_config::{Config, RustPlusConfig};
 use bot_db::{
-    Db, DbConfig, FileKeyring, KeyProvider, PostgresPairingStore, PostgresPushCredentialStore,
-    rewrap_secrets,
+    Db, DbConfig, FileKeyring, KeyProvider, PostgresLoginAudit, PostgresLoginSessions,
+    PostgresPairingStore, PostgresPushCredentialStore, rewrap_secrets,
 };
 #[cfg(feature = "live-acceptance")]
 use bot_discord::acceptance::DiscordAcceptanceClient;
@@ -120,16 +122,108 @@ impl PairingRuntime for BotPairingRuntime {
     }
 }
 
-/// Owns the whole Rust+ lifecycle: secret rewrap, then the companion
-/// supervisor, which restores or enrolls the account and runs its pairing
-/// service. Cancellation is honoured during startup as well as while running.
-async fn run_rustplus(
+/// The Rust+ ports the supervisor and the login coordinator share, so both
+/// write the same credential store through the same registrar.
+struct CompanionPorts {
+    credentials: Arc<dyn PushCredentialStore>,
+    registrar: Arc<dyn CompanionRegistrar>,
+}
+
+/// Everything the `rustplus-pairing` component runs, built before any
+/// component starts so the login handle can go to Discord.
+struct RustPlusComponent {
     database: Arc<Db>,
     keys: Arc<dyn KeyProvider>,
     config: RustPlusConfig,
-    login_enabled: bool,
+    ports: CompanionPorts,
+    switches: mpsc::Receiver<AccountSwitch>,
+    /// `Some` when `/login` is enabled; it sends on the supervisor's switch
+    /// channel.
+    login: Option<LoginCoordinator>,
+}
+
+/// Builds the Rust+ component and, when `/login` is enabled, the login
+/// coordinator and the handle Discord calls.
+fn rustplus_component(
+    config: &Config,
+    rustplus: &RustPlusConfig,
+    database: Arc<Db>,
+    keys: Arc<dyn KeyProvider>,
+) -> Result<(RustPlusComponent, Option<Arc<dyn CompanionLoginService>>), BoxError> {
+    let ports = CompanionPorts {
+        credentials: Arc::new(PostgresPushCredentialStore::new(
+            Arc::clone(&database),
+            Arc::clone(&keys),
+        )),
+        registrar: Arc::new(FacepunchRegistrar::new(
+            rustplus.fcm_sender_id().to_owned(),
+            CompanionEndpoints::production(),
+        )?),
+    };
+    let (switches, receiver) = mpsc::channel(SWITCH_QUEUE);
+    let (login, handle) = match config.login_public_host() {
+        Some(host) if config.login_enabled() => {
+            let legacy_steam_id = rustplus
+                .legacy_account()
+                .map(|legacy| SteamId::new(legacy.steam_id()))
+                .transpose()?;
+            let (coordinator, handle) = LoginCoordinator::new(
+                CoordinatorPorts {
+                    sessions: Arc::new(PostgresLoginSessions::new(Arc::clone(&database))),
+                    audit: Arc::new(PostgresLoginAudit::new(Arc::clone(&database))),
+                    credentials: Arc::clone(&ports.credentials),
+                    registrar: Arc::clone(&ports.registrar),
+                    switches,
+                },
+                LoginLinkBase::for_host(host.as_str())?,
+                legacy_steam_id,
+                CoordinatorTimings::default(),
+            );
+            let handle: Arc<dyn CompanionLoginService> = Arc::new(handle);
+            (Some(coordinator), Some(handle))
+        }
+        _ => {
+            // Nothing sends account switches without `/login`: the supervisor
+            // keeps running its current account when the channel closes.
+            drop(switches);
+            (None, None)
+        }
+    };
+    Ok((
+        RustPlusComponent {
+            database,
+            keys,
+            config: rustplus.clone(),
+            ports,
+            switches: receiver,
+            login,
+        },
+        handle,
+    ))
+}
+
+/// Owns the whole Rust+ lifecycle: secret rewrap, then the companion
+/// supervisor, which restores or enrolls the account and runs its pairing
+/// service, and beside it the login coordinator when `/login` is enabled.
+/// Cancellation is honoured during startup as well as while running.
+///
+/// The coordinator starts only after the rewrap, so it never enrolls while
+/// secrets are being rewrapped; `/login` requests made earlier wait in its
+/// queue. An idle supervisor that returns `Ok` leaves the coordinator running
+/// until shutdown; a supervisor error stops the coordinator and is returned.
+async fn run_rustplus(
+    component: RustPlusComponent,
     cancellation: CancellationToken,
 ) -> Result<(), BoxError> {
+    let RustPlusComponent {
+        database,
+        keys,
+        config,
+        ports,
+        switches,
+        login,
+    } = component;
+    let login_enabled = login.is_some();
     let rewrap = async {
         let rewrapped = rewrap_secrets(&database, keys.as_ref()).await?;
         info!(
@@ -153,33 +247,36 @@ async fn run_rustplus(
         })
         .transpose()?;
     let ports = SupervisorPorts {
-        credentials: Arc::new(PostgresPushCredentialStore::new(
-            Arc::clone(&database),
-            Arc::clone(&keys),
-        )),
+        credentials: ports.credentials,
         pairings: Arc::new(PostgresPairingStore::new(
             Arc::clone(&database),
             Arc::clone(&keys),
         )),
-        registrar: Arc::new(FacepunchRegistrar::new(
-            config.fcm_sender_id().to_owned(),
-            CompanionEndpoints::production(),
-        )?),
+        registrar: ports.registrar,
         runtime: Arc::new(BotPairingRuntime {
             database,
             keys,
             fcm_sender_id: config.fcm_sender_id().to_owned(),
         }),
     };
-    // PR 6 hands this sender to the `LoginCoordinator`. Until then nothing
-    // sends account switches, so it is dropped: the supervisor keeps running
-    // its current account when the channel closes.
-    let (switches, receiver) = mpsc::channel(SWITCH_QUEUE);
-    drop(switches);
-    CompanionSupervisor::new(ports, legacy, login_enabled, receiver)
-        .run(cancellation)
-        .await
-        .map_err(|error| Box::new(error) as BoxError)
+    let supervisor =
+        CompanionSupervisor::new(ports, legacy, login_enabled, switches).run(cancellation.clone());
+    let Some(coordinator) = login else {
+        return supervisor
+            .await
+            .map_err(|error| Box::new(error) as BoxError);
+    };
+    let login_cancellation = cancellation.child_token();
+    let supervised = async {
+        let result = supervisor.await;
+        if result.is_err() {
+            login_cancellation.cancel();
+        }
+        result
+    };
+    let (supervised, login) = tokio::join!(supervised, coordinator.run(login_cancellation.clone()));
+    let Ok(()) = login;
+    supervised.map_err(|error| Box::new(error) as BoxError)
 }
 
 #[cfg(feature = "live-acceptance")]
@@ -529,6 +626,7 @@ async fn run() -> Result<(), BoxError> {
 
             // Database startup is complete before Discord is constructed.
             let mut composition = Composition::new(CtrlCSignal);
+            let mut login = None;
             if let Some(rustplus_config) = config.rustplus() {
                 // Fail closed before starting components when the keyring is
                 // absent, malformed, or not owner-only.
@@ -536,26 +634,20 @@ async fn run() -> Result<(), BoxError> {
                     rustplus_config.keyring_file(),
                     rustplus_config.active_key_id(),
                 )?);
+                let (component, handle) =
+                    rustplus_component(&config, rustplus_config, Arc::clone(&database), keys)?;
+                login = handle;
+                info!(login_enabled = login.is_some(), "Rust+ pairing enabled");
                 let cancellation = composition.cancellation_token();
-                composition.register(
-                    "rustplus-pairing",
-                    run_rustplus(
-                        Arc::clone(&database),
-                        keys,
-                        rustplus_config.clone(),
-                        // PR 6 switches this to `config.login_enabled()` together
-                        // with the `LoginCoordinator`. Until then nothing can
-                        // send an account switch, so the recoverable idle
-                        // states would have no recovery path: keep them fatal.
-                        false,
-                        cancellation,
-                    ),
-                )?;
+                composition.register("rustplus-pairing", run_rustplus(component, cancellation))?;
             } else {
                 info!("Rust+ pairing disabled: no Rust+ companion configuration");
             }
-            let discord =
+            let mut discord =
                 DiscordHandle::new(DiscordConfig::new(config.discord_token().to_owned())?);
+            if let Some(service) = login {
+                discord = discord.with_login(service);
+            }
             let cancellation = composition.cancellation_token();
 
             composition.register("discord", async move {

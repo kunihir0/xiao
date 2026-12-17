@@ -14,14 +14,21 @@ live-acceptance = []
 workspace = true
 
 [dependencies]
+bot-application = { version = "0.1.0", path = "../application" }
 poise = { workspace = true, default-features = false }
 # Poise 0.7 does not expose Serenity's native TLS backend as a feature. This
 # feature-only dependency selects native TLS without leaking Serenity types.
 serenity = { version = "0.12.5", default-features = false, features = ["native_tls_backend"] }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+bot-domain = { version = "0.1.0", path = "../domain" }
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.cargo-shear]
 ignored = ["serenity"]

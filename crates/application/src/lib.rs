@@ -31,6 +31,9 @@ pub use login_coordinator::{
     CoordinatorPorts, CoordinatorTimings, InvalidLoginLinkBase, LoginCoordinator, LoginHandle,
     LoginLinkBase, SWITCH_TIMEOUT,
 };
+/// Re-exported because [`LoginFailure::Browser`] carries it: adapters that
+/// read a login outcome need no direct dependency on `login-session`.
+pub use login_session::FailureCode;
 pub use ports::*;
 pub use secret_file::{SecretFileError, load_owner_only_secret};
 pub use session::{

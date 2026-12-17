@@ -2,14 +2,27 @@
 //!
 //! Poise and Serenity types stay in this crate. The application only deals with
 //! [`DiscordConfig`], [`DiscordHandle`], readiness, and [`DiscordError`].
+//!
+//! With a [`CompanionLoginService`] attached ([`DiscordHandle::with_login`]),
+//! the bot also serves the owner-only `/login` command (ADR 0003). That port is
+//! the only application type this crate drives.
 
-use std::{fmt, future::Future, pin::Pin, time::Duration};
+use std::{collections::HashSet, fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
+use bot_application::CompanionLoginService;
 use poise::serenity_prelude as serenity;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "live-acceptance")]
 pub mod acceptance;
+mod login;
+mod owner;
+mod registration;
+
+pub use login::LOGIN_COMMAND_NAME;
+use login::LoginService;
+use owner::{OWNER_LOOKUP_TIMEOUT, OwnerLookup, resolve_owners};
+use registration::{Reconciled, reconcile};
 
 const REDACTED_TOKEN: &str = "[REDACTED]";
 
@@ -105,6 +118,7 @@ const CLIENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// composition before that future is polled.
 pub struct DiscordHandle {
     config: DiscordConfig,
+    login: Option<LoginService>,
     readiness_sender: watch::Sender<DiscordReadiness>,
     readiness_receiver: watch::Receiver<DiscordReadiness>,
 }
@@ -115,9 +129,21 @@ impl DiscordHandle {
         let (readiness_sender, readiness_receiver) = watch::channel(DiscordReadiness::Starting);
         Self {
             config,
+            login: None,
             readiness_sender,
             readiness_receiver,
         }
+    }
+
+    /// Serves `/login start` and `/login cancel` through `service`.
+    ///
+    /// Startup then looks up the application owner before the framework is
+    /// built; only that user may run `/login`, and a failed lookup denies
+    /// everyone.
+    #[must_use]
+    pub fn with_login(mut self, service: Arc<dyn CompanionLoginService>) -> Self {
+        self.login = Some(service);
+        self
     }
 
     /// Returns the latest readiness state without exposing Serenity internals.
@@ -138,6 +164,7 @@ impl DiscordHandle {
     async fn run_inner(self, cancellation: CancellationToken) -> Result<(), DiscordError> {
         let DiscordHandle {
             config,
+            login,
             readiness_sender,
             readiness_receiver: _,
         } = self;
@@ -148,40 +175,36 @@ impl DiscordHandle {
             return Ok(());
         }
 
-        let (setup_sender, setup_receiver) = oneshot::channel();
-        let framework = poise::Framework::builder()
-            .options(poise::FrameworkOptions {
-                commands: vec![ping()],
-                on_error: on_framework_error,
-                ..Default::default()
-            })
-            .setup(move |ctx, ready_event, _framework| {
-                Box::pin(async move {
-                    tracing::info!(
-                        bot_user = %ready_event.user.name,
-                        bot_id = %ready_event.user.id.get(),
-                        guild_count = ready_event.guilds.len(),
-                        "Discord gateway READY received"
-                    );
-                    match register_global_ping(ctx).await {
-                        Ok(()) => {
-                            tracing::info!("Discord global slash command registration succeeded");
-                            let _ = setup_sender.send(SetupStatus::Ready);
-                            Ok(())
-                        }
-                        Err(error) => {
-                            let detail = error.to_string();
-                            tracing::error!(
-                                error = %detail,
-                                "Discord command registration failed during setup"
-                            );
-                            let _ = setup_sender.send(SetupStatus::RegistrationFailed(detail));
-                            Ok(())
-                        }
+        // Poise reads `owners` as a fixed set, so the owner is known before
+        // the framework exists. Without `/login` nothing is owner-only and no
+        // lookup is made.
+        let owners = match &login {
+            Some(_) => {
+                let http = serenity::Http::new(&config.token);
+                match resolve_owners(
+                    http.get_current_application_info(),
+                    &cancellation,
+                    OWNER_LOOKUP_TIMEOUT,
+                )
+                .await
+                {
+                    OwnerLookup::Resolved(owners) => owners,
+                    OwnerLookup::Cancelled => {
+                        readiness_sender.send_replace(DiscordReadiness::Stopping);
+                        publish_stopped(&readiness_sender);
+                        return Ok(());
                     }
-                })
-            })
-            .build();
+                }
+            }
+            None => HashSet::new(),
+        };
+
+        let (setup_sender, setup_receiver) = oneshot::channel();
+        let data = CommandData {
+            login,
+            cancellation: cancellation.clone(),
+        };
+        let framework = build_framework(data, owners, setup_sender);
 
         let intents = serenity::GatewayIntents::GUILDS;
         let client_builder =
@@ -224,18 +247,83 @@ impl DiscordHandle {
     }
 }
 
-async fn register_global_ping(ctx: &serenity::Context) -> Result<(), Box<serenity::Error>> {
-    let commands = ctx.http.get_global_commands().await?;
-    if commands
-        .iter()
-        .any(|command| command.name == PING_COMMAND_NAME)
-    {
-        return Ok(());
+/// State shared with every command invocation.
+pub(crate) struct CommandData {
+    /// `Some` when `/login` is enabled.
+    login: Option<LoginService>,
+    /// The Discord component's shutdown token. Long-running commands end when
+    /// it fires.
+    cancellation: CancellationToken,
+}
+
+impl fmt::Debug for CommandData {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommandData")
+            .field("login_enabled", &self.login.is_some())
+            .finish_non_exhaustive()
     }
-    let command =
-        serenity::builder::CreateCommand::new(PING_COMMAND_NAME).description("Responds with pong.");
-    ctx.http.create_global_command(&command).await?;
-    Ok(())
+}
+
+/// The bot's commands: `/ping`, plus `/login` when it is enabled.
+pub(crate) fn command_set(login_enabled: bool) -> Vec<poise::Command<CommandData, DiscordError>> {
+    let mut commands = vec![ping()];
+    if login_enabled {
+        commands.push(login::login());
+    }
+    commands
+}
+
+/// Builds the framework with a fixed owner set.
+///
+/// `initialize_owners` is off on the builder, which overrides the options:
+/// Poise's own initialization would add the whole team, and `/login` allows
+/// the team owner only.
+fn build_framework(
+    data: CommandData,
+    owners: HashSet<serenity::UserId>,
+    setup_sender: oneshot::Sender<SetupStatus>,
+) -> poise::Framework<CommandData, DiscordError> {
+    poise::Framework::builder()
+        .options(poise::FrameworkOptions {
+            commands: command_set(data.login.is_some()),
+            on_error: on_framework_error,
+            owners,
+            initialize_owners: false,
+            ..Default::default()
+        })
+        .initialize_owners(false)
+        .setup(move |ctx, ready_event, framework| {
+            Box::pin(async move {
+                tracing::info!(
+                    bot_user = %ready_event.user.name,
+                    bot_id = %ready_event.user.id.get(),
+                    guild_count = ready_event.guilds.len(),
+                    "Discord gateway READY received"
+                );
+                let wanted =
+                    poise::builtins::create_application_commands(&framework.options().commands);
+                match reconcile(&ctx.http, wanted).await {
+                    Ok(reconciled) => {
+                        tracing::info!(
+                            replaced = reconciled == Reconciled::Replaced,
+                            "Discord global slash commands reconciled"
+                        );
+                        let _ = setup_sender.send(SetupStatus::Ready);
+                    }
+                    Err(error) => {
+                        let detail = error.to_string();
+                        tracing::error!(
+                            error = %detail,
+                            "Discord command registration failed during setup"
+                        );
+                        let _ = setup_sender.send(SetupStatus::RegistrationFailed(detail));
+                    }
+                }
+                Ok(data)
+            })
+        })
+        .build()
 }
 
 async fn run_lifecycle(
@@ -365,7 +453,8 @@ enum SetupStatus {
     RegistrationFailed(String),
 }
 
-type CommandContext<'a> = poise::Context<'a, (), DiscordError>;
+type CommandContext<'a> = poise::Context<'a, CommandData, DiscordError>;
+type ApplicationContext<'a> = poise::ApplicationContext<'a, CommandData, DiscordError>;
 
 /// Responds with pong.
 #[poise::command(slash_command)]
@@ -383,10 +472,24 @@ async fn ping(ctx: CommandContext<'_>) -> Result<(), DiscordError> {
 }
 
 fn on_framework_error(
-    error: poise::FrameworkError<'_, (), DiscordError>,
+    error: poise::FrameworkError<'_, CommandData, DiscordError>,
 ) -> poise::BoxFuture<'_, ()> {
     Box::pin(async move {
-        tracing::error!(error = ?error, "Discord framework error");
+        match error {
+            poise::FrameworkError::NotAnOwner { ctx, .. } => {
+                tracing::warn!(
+                    command = %ctx.command().qualified_name,
+                    "owner-only command refused"
+                );
+                let denial = poise::CreateReply::default()
+                    .content(login::OWNER_ONLY_DENIAL)
+                    .ephemeral(true);
+                if ctx.send(denial).await.is_err() {
+                    tracing::warn!("sending the owner-only denial failed");
+                }
+            }
+            error => tracing::error!(error = ?error, "Discord framework error"),
+        }
     })
 }
 
@@ -408,6 +511,89 @@ mod tests {
         assert!(command.slash_action.is_some());
         assert!(command.prefix_action.is_none());
         assert_eq!(PING_RESPONSE, "pong");
+    }
+
+    fn framework(
+        login_enabled: bool,
+        owners: std::collections::HashSet<poise::serenity_prelude::UserId>,
+    ) -> poise::Framework<super::CommandData, DiscordError> {
+        let login: Option<super::LoginService> = if login_enabled {
+            Some(std::sync::Arc::new(NoLogin))
+        } else {
+            None
+        };
+        let (setup_sender, _setup_receiver) = oneshot::channel();
+        super::build_framework(
+            super::CommandData {
+                login,
+                cancellation: CancellationToken::new(),
+            },
+            owners,
+            setup_sender,
+        )
+    }
+
+    struct NoLogin;
+
+    impl bot_application::CompanionLoginService for NoLogin {
+        fn begin<'a>(
+            &'a self,
+            _owner: bot_application::DiscordUserId,
+        ) -> bot_application::BoxFuture<
+            'a,
+            Result<bot_application::LoginTicket, bot_application::LoginStartError>,
+        > {
+            Box::pin(async { Err(bot_application::LoginStartError::Disabled) })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            _owner: bot_application::DiscordUserId,
+        ) -> bot_application::BoxFuture<'a, Result<bool, bot_application::LoginStartError>>
+        {
+            Box::pin(async { Err(bot_application::LoginStartError::Disabled) })
+        }
+    }
+
+    #[test]
+    fn framework_uses_exactly_the_resolved_owner() {
+        let owner = poise::serenity_prelude::UserId::new(7);
+        let framework = framework(true, std::collections::HashSet::from([owner]));
+        let options = framework.options();
+        // Poise's own owner initialization would add every team member.
+        assert!(!options.initialize_owners);
+        assert_eq!(options.owners.len(), 1);
+        assert!(options.owners.contains(&owner));
+    }
+
+    #[test]
+    fn empty_owner_set_leaves_login_owner_only_for_everyone() {
+        let framework = framework(true, std::collections::HashSet::new());
+        let options = framework.options();
+        assert!(!options.initialize_owners);
+        assert!(options.owners.is_empty());
+        assert!(!options.skip_checks_for_owners);
+        let login = options
+            .commands
+            .iter()
+            .find(|command| command.name == super::LOGIN_COMMAND_NAME);
+        assert!(login.is_some_and(
+            |login| login.owners_only && login.subcommands.iter().all(|sub| sub.owners_only)
+        ));
+    }
+
+    #[test]
+    fn login_is_registered_only_when_enabled() {
+        let names = |enabled| {
+            framework(enabled, std::collections::HashSet::new())
+                .options()
+                .commands
+                .iter()
+                .map(|command| command.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), [PING_COMMAND_NAME]);
+        assert_eq!(names(true), [PING_COMMAND_NAME, super::LOGIN_COMMAND_NAME]);
     }
 
     #[test]
