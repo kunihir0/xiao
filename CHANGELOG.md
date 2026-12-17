@@ -8,6 +8,14 @@ All notable externally meaningful changes are documented here. Releases follow S
 
 ## Unreleased
 
+- Added the owner-only Discord `/login start` and `/login cancel` commands
+  (ADR 0003, #46). They are registered only when Rust+ group A and
+  `LOGIN_PUBLIC_HOST` are both set. `/login start` replies ephemerally with the
+  one-time link, the login host and the confirm code, then asks the owner to
+  confirm the SteamID with buttons only they can press; nothing is registered
+  without Confirm. Global command registration now reconciles the whole set by
+  name and shape instead of only adding `/ping`, so stale or changed commands
+  are replaced.
 - Added the isolated `phase0-live-proof` harness for issue #23: an
   approval-gated, redacted-manifest live proof of the FCM/MCS → pairing → Rust+
   entity-event chain, a public `rustplus_adapter::parse_pairing_notification`,

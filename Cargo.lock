@@ -241,7 +241,11 @@ dependencies = [
 name = "bot-discord"
 version = "0.1.0"
 dependencies = [
+ "bot-application",
+ "bot-domain",
  "poise",
+ "serde",
+ "serde_json",
  "serenity",
  "thiserror 2.0.21",
  "tokio",
