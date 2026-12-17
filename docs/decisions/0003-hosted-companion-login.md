@@ -1,6 +1,7 @@
 # ADR 0003: Hosted Rust+ companion login service
 
 Status: accepted. Amends ADR 0001 (web surface) and ADR 0002 (token source).
+Amended 2026-12-17: the HTTP layer is first-party code on hyper (Amendment 1).
 Effective for implementation once `.omp/AGENTS.md` carries the `xiao-login`
 exception. Implementation is tracked in the issue linked from the PR that
 adds this ADR.
@@ -454,8 +455,22 @@ login-session + bot-db[login-broker only] + config + telemetry <- apps/login
     `tokio-tungstenite`. This duplicate is accepted by this ADR, rather than
     hand-maintaining a CDP client.
   - Its event handler is an owned task, and Chromium is killed on drop.
-- `axum` 0.8 with `default-features = false`, features `tokio`, `http1`,
-  `query` and `form`; no `tower-http` trace layer.
+- `hyper` 1 with features `server` and `http1`, `hyper-util` 0.1 with
+  features `tokio`, `server` and `http1`, and `http-body-util` 0.1. All three
+  are already locked through reqwest; serving adds only `httpdate`.
+  - Routing, the header policy, guards and limits are first-party code in
+    `apps/login/src/http/`: an exact match on method and path for the six
+    routes above, 404 for any other path and 405 for a wrong method.
+  - One function applies the "Headers on every response" set to every
+    response, refusals, 404 and 405 included.
+  - Body limits use `http_body_util::Limited`; header-read timeouts use
+    hyper's HTTP/1 builder; the connection cap is a semaphore in the accept
+    loop. No tower layers and no request-URI tracing.
+  - On cancellation the accept loop stops and each open connection gets
+    hyper's graceful shutdown, bounded by the service's shutdown timeout.
+  - Tests in `apps/login` cover each route, the 404 and 405 paths, the
+    header set on every status, the body and header limits, and the
+    byte-identical refusal page.
 - The crypto uses only the workspace's `p256` (ecdh), `hkdf`, `sha2`,
   `aes-gcm-siv` and `rand`.
 - The QR is Steam's own image, so there is no QR crate.
@@ -467,6 +482,16 @@ login-session + bot-db[login-broker only] + config + telemetry <- apps/login
 - Scanning the QR and approving in the Steam app (the user's own account).
 - Confirming the shown SteamID in Discord.
 - Pairing a server in game.
+
+### Amendment 1 (2026-12-17): first-party HTTP layer
+
+The service has six fixed routes and one response policy, so a framework
+adds code xiao would not use. Plain hyper keeps xiao-login's dependency tree
+at about 24 crates instead of 44 with axum, and exposes the header timeouts
+and accept loop the limits above need. xiao owns a few hundred lines on a
+security boundary in exchange, covered by the tests listed above. Revisit if
+a second HTTP service is added: extract the module into a shared crate then.
+This applies [ADR 0004](0004-build-or-borrow.md).
 
 ## Consequences
 
